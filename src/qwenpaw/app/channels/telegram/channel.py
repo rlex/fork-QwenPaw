@@ -288,14 +288,58 @@ def _message_meta(update: Any) -> dict:
     user_id = str(getattr(user, "id", "")) if user else ""
     username = (getattr(user, "username", None) or "") if user else ""
     chat_type = getattr(chat, "type", "") if chat else ""
+    message_thread_id = getattr(message, "message_thread_id", None)
+    is_topic_message = bool(getattr(message, "is_topic_message", False))
+    is_forum = getattr(chat, "is_forum", False) is True
+    # DirectMessagesTopic (Bot API 9.2+, PTB Message attribute
+    # `direct_messages_topic`) marks a message inside a channel "direct
+    # messages chat" topic (a supergroup with Chat.is_direct_messages).
+    # Replies there must use `direct_messages_topic_id` (required for
+    # direct messages chats); echoing the inbound `message_thread_id`
+    # back fails with "400 Bad Request: message thread not found".
+    # Private-chat forum topics (Bot API 9.3+) support outbound
+    # `message_thread_id` directly and carry no DirectMessagesTopic.
+    dm_topic_id = None
+    dm_topic = getattr(message, "direct_messages_topic", None)
+    if dm_topic is not None:
+        dm_topic_id = getattr(dm_topic, "topic_id", None)
+    is_group = chat_type in ("group", "supergroup", "channel")
+    # hermes-agent `_effective_thread_id` footgun: Telegram populates
+    # `message_thread_id` with a reply-UI anchor id on plain group/DM
+    # replies; those ids are not topic/session routing ids and must not
+    # be treated as such (they would split sessions and misroute sends).
+    # Trust it only for real topic messages: forum supergroups (is_forum
+    # or a topic message) and private-chat topic mode (is_topic_message).
+    # Channel direct messages chats do not need it (dm_topic_id above).
+    if message_thread_id is not None and not (
+        is_topic_message or (is_group and is_forum)
+    ):
+        message_thread_id = None
     return {
         "chat_id": chat_id,
         "user_id": user_id,
         "username": username,
         "message_id": str(getattr(message, "message_id", "")),
-        "is_group": chat_type in ("group", "supergroup", "channel"),
-        "message_thread_id": getattr(message, "message_thread_id", None),
+        "is_group": is_group,
+        "message_thread_id": message_thread_id,
+        "direct_messages_topic_id": dm_topic_id,
     }
+
+
+def _is_thread_routing_error(exc: Exception) -> bool:
+    """True if a send error means the thread/topic route was rejected
+    ("400 Bad Request: message thread not found"), e.g. for a deleted
+    topic or a raw thread id echoed into a channel direct messages chat.
+    Such sends should be retried to the chat root without thread kwargs
+    instead of being dropped."""
+    low = str(exc).lower()
+    return (
+        "thread not found" in low
+        or "message thread" in low
+        or "forum topic" in low
+        or "topic_closed" in low
+        or "topic closed" in low
+    )
 
 
 class TelegramChannel(BaseChannel):
@@ -729,6 +773,65 @@ class TelegramChannel(BaseChannel):
             if self._typing_tasks.get(chat_id) is asyncio.current_task():
                 self._typing_tasks.pop(chat_id, None)
 
+    def _thread_send_kwargs(self, meta: Optional[dict]) -> dict:
+        """Build the thread-routing kwargs for a Telegram send.
+
+        `direct_messages_topic_id` marks a channel direct messages chat
+        topic; route those replies through `direct_messages_topic_id`
+        (required for direct messages chats — echoing the inbound
+        `message_thread_id` back fails with "400 Bad Request: message
+        thread not found"). Forum supergroup topics and private-chat
+        forum-topic mode (Bot API 9.3+) route through `message_thread_id`.
+        If a thread route is still rejected, `_send_with_thread_guard`
+        drops it and resends to the chat root rather than silently losing
+        the reply.
+        """
+        if not meta:
+            return {}
+        dm_topic_id = meta.get("direct_messages_topic_id")
+        if dm_topic_id is not None:
+            return {"direct_messages_topic_id": int(dm_topic_id)}
+        message_thread_id = meta.get("message_thread_id")
+        if message_thread_id is None:
+            return {}
+        return {"message_thread_id": int(message_thread_id)}
+
+    async def _send_with_thread_guard(
+        self,
+        send_call: Any,
+        thread_kwargs: dict,
+    ) -> Any:
+        """Invoke ``send_call(**thread_kwargs)``, retrying once without the
+        thread id if Telegram rejects it (e.g. "400 Bad Request: message
+        thread not found" for a deleted topic or a mismatched thread id),
+        which would otherwise drop the reply. This
+        guarantees the message is delivered to the chat instead of vanishing.
+        On a thread rejection ``thread_kwargs`` is cleared in place, so
+        multi-chunk/multi-part sends stop retrying the known-dead route.
+        Returns the sent message (truthy) on success, None on failure."""
+        try:
+            return await send_call(**thread_kwargs)
+        except BadRequest as exc:
+            if thread_kwargs and _is_thread_routing_error(exc):
+                logger.warning(
+                    "telegram: thread routing rejected (%s); resending to "
+                    "chat root without thread id",
+                    exc,
+                )
+                thread_kwargs.clear()
+                try:
+                    return await send_call()
+                except Exception:
+                    logger.exception(
+                        "telegram resend without thread id failed",
+                    )
+                    return None
+            logger.warning("telegram send rejected: %s", exc)
+            return None
+        except Exception:
+            logger.exception("telegram send_message failed")
+            return None
+
     async def send(
         self,
         to_handle: str,
@@ -747,44 +850,36 @@ class TelegramChannel(BaseChannel):
         bot = self._application.bot
         if not bot:
             return
-        message_thread_id = meta.get("message_thread_id")
+        thread_kwargs = self._thread_send_kwargs(meta)
         self._stop_typing(chat_id)
         if self._is_processing.get(to_handle, False):
             self._start_typing(chat_id)
         chunks = self._chunk_text(text)
         for chunk in chunks:
             html_chunk = markdown_to_telegram_html(chunk)
-            try:
-                kwargs = {
-                    "chat_id": chat_id,
-                    "text": html_chunk,
-                    "parse_mode": ParseMode.HTML,
-                }
-                if message_thread_id is not None:
-                    kwargs["message_thread_id"] = message_thread_id
-                await bot.send_message(**kwargs)
-            except BadRequest as exc:
-                logger.warning(
-                    "telegram HTML send failed, trying plain text: %s",
-                    exc,
-                )
-                try:
-                    plain_chunk = html.unescape(
-                        re.sub(r"<[^>]+>", "", html_chunk),
-                    )
-                    kwargs = {
-                        "chat_id": chat_id,
-                        "text": plain_chunk,
-                    }
-                    if message_thread_id is not None:
-                        kwargs["message_thread_id"] = message_thread_id
-                    await bot.send_message(**kwargs)
-                except Exception:
-                    logger.exception("telegram send_message fallback failed")
-                    return
-            except Exception:
-                logger.exception("telegram send_message failed")
-                return
+            sent = await self._send_with_thread_guard(
+                lambda **tw: bot.send_message(
+                    chat_id=chat_id,
+                    text=html_chunk,
+                    parse_mode=ParseMode.HTML,
+                    **tw,
+                ),
+                thread_kwargs,
+            )
+            if sent:
+                continue
+            # HTTP/HTML parse rejected (or send failed) -> plain text retry.
+            plain_chunk = html.unescape(
+                re.sub(r"<[^>]+>", "", html_chunk),
+            )
+            await self._send_with_thread_guard(
+                lambda **tw: bot.send_message(
+                    chat_id=chat_id,
+                    text=plain_chunk,
+                    **tw,
+                ),
+                thread_kwargs,
+            )
 
     async def send_media(  # pylint: disable=too-many-statements
         self,
@@ -805,7 +900,7 @@ class TelegramChannel(BaseChannel):
         bot = self._application.bot
         if not bot:
             return
-        message_thread_id = meta.get("message_thread_id")
+        thread_kwargs = self._thread_send_kwargs(meta)
         self._stop_typing(chat_id)
         if self._is_processing.get(to_handle, False):
             self._start_typing(chat_id)
@@ -820,7 +915,7 @@ class TelegramChannel(BaseChannel):
                     value=image_url,
                     method_name="send_photo",
                     payload_name="photo",
-                    message_thread_id=message_thread_id,
+                    thread_kwargs=thread_kwargs,
                 )
             elif part_type == ContentType.VIDEO:
                 video_url = getattr(part, "video_url", None)
@@ -830,7 +925,7 @@ class TelegramChannel(BaseChannel):
                     value=video_url,
                     method_name="send_video",
                     payload_name="video",
-                    message_thread_id=message_thread_id,
+                    thread_kwargs=thread_kwargs,
                 )
             elif part_type == ContentType.AUDIO:
                 audio_data = getattr(part, "data", None)
@@ -840,7 +935,7 @@ class TelegramChannel(BaseChannel):
                     value=audio_data,
                     method_name="send_audio",
                     payload_name="audio",
-                    message_thread_id=message_thread_id,
+                    thread_kwargs=thread_kwargs,
                 )
             elif part_type == ContentType.FILE:
                 file_url = getattr(part, "file_url", None)
@@ -850,7 +945,7 @@ class TelegramChannel(BaseChannel):
                     value=file_url,
                     method_name="send_document",
                     payload_name="document",
-                    message_thread_id=message_thread_id,
+                    thread_kwargs=thread_kwargs,
                 )
         except _FileTooLargeError as exc:
             logger.warning("telegram send_media: file too large: %s", exc)
@@ -922,7 +1017,7 @@ class TelegramChannel(BaseChannel):
     async def _send_placeholder(
         self,
         chat_id: str,
-        message_thread_id: Optional[int],
+        thread_kwargs: dict,
         stream_type: str,
     ) -> Optional[int]:
         """Send a placeholder message and return its message_id."""
@@ -932,21 +1027,18 @@ class TelegramChannel(BaseChannel):
         if not bot:
             return None
         prefix = "💭 " if stream_type == "reasoning" else ""
-        try:
-            kwargs: Dict[str, Any] = {
-                "chat_id": chat_id,
-                "text": f"{prefix}{_STREAM_PLACEHOLDER}",
-            }
-            if message_thread_id is not None:
-                kwargs["message_thread_id"] = message_thread_id
-            msg = await bot.send_message(**kwargs)
-            return msg.message_id
-        except Exception:
-            logger.debug(
-                "telegram: failed to send streaming placeholder to %s",
-                chat_id,
-            )
+        text = f"{prefix}{_STREAM_PLACEHOLDER}"
+        msg = await self._send_with_thread_guard(
+            lambda **tw: bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                **tw,
+            ),
+            thread_kwargs,
+        )
+        if msg is None:
             return None
+        return msg.message_id
 
     async def _edit_stream_message(
         self,
@@ -1033,11 +1125,11 @@ class TelegramChannel(BaseChannel):
         chat_id = send_meta.get("chat_id") or to_handle
         if not chat_id:
             return
-        message_thread_id = send_meta.get("message_thread_id")
+        thread_kwargs = self._thread_send_kwargs(send_meta)
         state = self._get_stream_state(send_meta)
         msg_id = await self._send_placeholder(
             chat_id,
-            message_thread_id,
+            thread_kwargs,
             stream_type,
         )
         if msg_id:
@@ -1214,7 +1306,7 @@ class TelegramChannel(BaseChannel):
         value: Any,
         method_name: str,
         payload_name: str,
-        message_thread_id: Optional[int],
+        thread_kwargs: dict,
     ) -> None:
         """Send media from URL or local file path."""
         if not value:
@@ -1253,7 +1345,7 @@ class TelegramChannel(BaseChannel):
                         method_name=method_name,
                         payload_name=payload_name,
                         payload=media_file,
-                        message_thread_id=message_thread_id,
+                        thread_kwargs=thread_kwargs,
                     )
             except OSError as exc:
                 logger.warning(
@@ -1269,7 +1361,7 @@ class TelegramChannel(BaseChannel):
             method_name=method_name,
             payload_name=payload_name,
             payload=value,
-            message_thread_id=message_thread_id,
+            thread_kwargs=thread_kwargs,
         )
 
     async def _send_media_payload(
@@ -1280,18 +1372,38 @@ class TelegramChannel(BaseChannel):
         method_name: str,
         payload_name: str,
         payload: Any,
-        message_thread_id: Optional[int],
+        thread_kwargs: dict,
     ) -> None:
         """Send a prepared Telegram media payload."""
         if not payload:
             return
-        kwargs = {
+        base_kwargs = {
             "chat_id": chat_id,
             payload_name: payload,
         }
-        if message_thread_id is not None:
-            kwargs["message_thread_id"] = message_thread_id
-        await getattr(bot, method_name)(**kwargs)
+        if thread_kwargs:
+            base_kwargs.update(thread_kwargs)
+        try:
+            await getattr(bot, method_name)(**base_kwargs)
+        except BadRequest as exc:
+            # Thread route rejected (e.g. a raw thread id echoed into a
+            # channel direct messages chat, or a deleted topic); drop it
+            # and resend to the chat root instead of silently losing the
+            # media.
+            if thread_kwargs and _is_thread_routing_error(exc):
+                logger.warning(
+                    "telegram: media thread routing rejected (%s); "
+                    "resending to chat root without thread id",
+                    exc,
+                )
+                thread_kwargs.clear()
+                root_kwargs = {
+                    "chat_id": chat_id,
+                    payload_name: payload,
+                }
+                await getattr(bot, method_name)(**root_kwargs)
+                return
+            raise
 
     async def _polling_cycle(self, app) -> None:
         """Run one polling lifecycle: init → poll → watchdog."""
@@ -1548,10 +1660,23 @@ class TelegramChannel(BaseChannel):
         sender_id: str,
         channel_meta: Optional[dict] = None,
     ) -> str:
-        """Session by chat_id (one session per chat)."""
+        """Session by chat_id, plus thread/topic id when the message comes
+        from a topic (forum supergroup topic, private-chat forum-topic
+        mode, or channel direct messages chat topic). Each topic therefore
+        gets its own independent context, so threads behave like separate
+        conversations (as in Hermes).
+
+        Plain DMs (no message_thread_id) keep the legacy ``telegram:{chat}``
+        id, so existing conversations and cron dispatch are unaffected.
+        """
         meta = channel_meta or {}
         chat_id = meta.get("chat_id")
+        topic_id = meta.get("direct_messages_topic_id") or meta.get(
+            "message_thread_id",
+        )
         if chat_id:
+            if topic_id is not None:
+                return f"telegram:{chat_id}:{topic_id}"
             return f"telegram:{chat_id}"
         return f"telegram:{sender_id}"
 
@@ -1563,7 +1688,7 @@ class TelegramChannel(BaseChannel):
             return str(chat_id)
         sid = getattr(request, "session_id", "")
         if sid.startswith("telegram:"):
-            return sid.split(":", 1)[-1]
+            return sid.split(":", 1)[-1].split(":", 1)[0]
         return getattr(request, "user_id", "") or ""
 
     def build_agent_request_from_native(self, native_payload: Any) -> Any:
@@ -1587,7 +1712,11 @@ class TelegramChannel(BaseChannel):
         return request
 
     def to_handle_from_target(self, *, user_id: str, session_id: str) -> str:
-        """Cron dispatch: use session_id suffix as chat_id."""
+        """Cron dispatch: use session_id chat portion as chat_id.
+
+        Handles both ``telegram:{chat}`` and the per-topic
+        ``telegram:{chat}:{topic}`` form by returning only the chat id.
+        """
         if session_id.startswith("telegram:"):
-            return session_id.split(":", 1)[-1]
+            return session_id.split(":", 1)[-1].split(":", 1)[0]
         return user_id
